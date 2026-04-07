@@ -1,0 +1,25 @@
+# secrets and credentials — never commit these
+*.env
+.env.*
+terraform.tfvars
+!staging.tfvars
+!prod.tfvars
+
+# Terraform state files — managed remotely in S3, never commit locally
+*.tfstate
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+tfplan
+
+# Python
+__pycache__/
+*.pyc
+venv/
+
+# Node
+node_modules/
+frontend/build/
+
+# macOS
+.DS_Store

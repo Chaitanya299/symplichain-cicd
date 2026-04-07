@@ -1,0 +1,153 @@
+name: Deploy to Production
+
+on:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_USER: symplichain
+          POSTGRES_PASSWORD: testpassword
+          POSTGRES_DB: symplichain_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Django tests
+        run: pytest --tb=short
+        env:
+          DATABASE_URL: postgres://symplichain:testpassword@localhost:5432/symplichain_test
+          REDIS_URL: redis://localhost:6379/0
+          DJANGO_SETTINGS_MODULE: symplichain.settings.test
+          SECRET_KEY: test-secret-key-not-for-production
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build React frontend
+        run: npm ci && npm run build
+        working-directory: frontend
+
+      - name: Upload frontend build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-build-prod
+          path: frontend/build/
+
+  deploy:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: test
+    environment: production   # requires manual approval — configure in GitHub Settings → Environments
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download frontend build
+        uses: actions/download-artifact@v4
+        with:
+          name: frontend-build-prod
+          path: frontend/build/
+
+      # Blue-Green: deploy to Green EC2 first, switch traffic after health check
+      - name: Deploy to Green EC2
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.PROD_GREEN_EC2_HOST }}
+          username: ubuntu
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
+            cd /app
+
+            echo "Pulling latest code..."
+            git pull origin main
+
+            echo "Installing dependencies..."
+            source venv/bin/activate
+            pip install -r requirements.txt
+
+            echo "Running migrations..."
+            python manage.py migrate --noinput
+
+            echo "Collecting static files..."
+            python manage.py collectstatic --noinput
+
+            echo "Restarting services..."
+            sudo systemctl restart gunicorn
+            sudo systemctl restart celery
+            sudo systemctl restart celery-beat
+
+            echo "Waiting for gunicorn to stabilize..."
+            sleep 5
+            sudo systemctl is-active gunicorn
+
+      - name: Health check Green
+        run: |
+          curl --retry 5 --retry-delay 3 --fail \
+            http://${{ secrets.PROD_GREEN_EC2_HOST }}/health/
+        # If this fails, the deploy job fails and production traffic stays on Blue
+
+      - name: Switch Nginx traffic to Green
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.NGINX_HOST }}
+          username: ubuntu
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            sudo sed -i \
+              "s/${{ secrets.PROD_BLUE_EC2_HOST }}/${{ secrets.PROD_GREEN_EC2_HOST }}/g" \
+              /etc/nginx/conf.d/symplichain.conf
+            sudo nginx -t  # validate config before reloading
+            sudo nginx -s reload
+            echo "Traffic switched to Green"
+
+      - name: Sync frontend to S3
+        run: |
+          aws s3 sync frontend/build/ s3://${{ secrets.PROD_S3_BUCKET }} --delete
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: ap-south-1
+
+      - name: Invalidate CloudFront cache
+        run: |
+          aws cloudfront create-invalidation \
+            --distribution-id ${{ secrets.PROD_CF_DISTRIBUTION_ID }} \
+            --paths "/*"
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
